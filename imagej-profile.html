@@ -1,0 +1,480 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ImageJ 蛍光プロファイル集計</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #eef3f7; color: #17293e; font: 15px/1.65 system-ui, sans-serif; }
+    main { width: min(100% - 32px, 1000px); margin: 34px auto; }
+    h1 { font-size: clamp(23px, 4vw, 34px); margin: 0 0 6px; line-height: 1.3; }
+    h2 { font-size: 20px; margin: 0; }
+    p { margin: 6px 0; }
+    code { color: #123e63; }
+    section { background: white; padding: clamp(15px, 3vw, 25px); margin: 20px 0; border: 1px solid #d3e0ea; border-radius: 14px; }
+    .row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
+    .actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+    #groups { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 365px), 1fr)); gap: 12px; margin: 14px 0; }
+    fieldset { margin: 0; min-width: 0; padding: 10px 13px 13px; border: 1px solid #bfcfdd; border-radius: 9px; }
+    legend { padding: 0 5px; font-weight: 650; }
+    input, button { font: inherit; }
+    input[type="text"], input[type="number"] { min-width: 0; padding: 4px 7px; border: 1px solid #aabed0; border-radius: 5px; color: inherit; background: white; }
+    input[type="text"] { width: min(100%, 150px); }
+    input[type="file"] { max-width: 100%; margin-top: 8px; }
+    input[type="number"] { width: 82px; }
+    button { padding: 5px 11px; border: 1px solid #9bb3c7; border-radius: 6px; background: #f4f8fb; color: #153b5a; cursor: pointer; }
+    button.primary { background: #14547c; color: white; border-color: #14547c; font-weight: 650; }
+    button:disabled { opacity: .52; cursor: default; }
+    :focus-visible { outline: 2px solid #1776a7; outline-offset: 2px; }
+    .file-list { list-style: none; padding: 0; margin: 0; }
+    .file-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin: 8px 0 0; }
+    .file-name { flex: 1 1 120px; overflow-wrap: anywhere; }
+    .small { font-size: 13px; color: #476078; }
+    #errors { color: #982e29; }
+    #errors li { overflow-wrap: anywhere; }
+    #plot { display: block; width: 100%; height: 350px; }
+    #legend { display: flex; flex-wrap: wrap; gap: 6px 18px; list-style: none; padding: 0; }
+    #legend li { display: flex; align-items: center; gap: 7px; overflow-wrap: anywhere; }
+    .swatch { width: 19px; flex: none; border-top: 3px solid; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>ImageJ 蛍光プロファイル集計</h1>
+  <p>細胞ごとに距離を0〜100%に換算し、1%刻みの蛍光強度から群平均を描きます。</p>
+  <section aria-labelledby="input-title">
+    <div class="row">
+      <h2 id="input-title">プロファイルを追加</h2>
+      <button type="button" id="add-group">群を追加</button>
+    </div>
+    <p class="small">ImageJの <code>Analyze → Plot Profile → List</code> で距離（X）と強度（Y）を保存します。1細胞につき1ファイル（CSV、TSV、TXT）を選びます。</p>
+    <p class="small">線を引く向きと両端の基準をそろえてください。背景を入力した場合は、その値を細胞の強度から引きます。</p>
+    <div id="groups"></div>
+    <button type="button" class="primary" id="calculate">群平均を計算</button>
+    <p id="status" class="small" role="status"></p>
+    <ul id="errors" aria-live="polite" hidden></ul>
+  </section>
+  <section id="results" aria-labelledby="result-title" hidden>
+    <div class="row">
+      <h2 id="result-title">群平均の蛍光プロファイル</h2>
+      <div class="actions">
+        <button type="button" id="plot-png">グラフをPNG保存</button>
+        <button type="button" id="mean-csv">群平均CSV</button>
+        <button type="button" id="cell-csv">細胞別CSV</button>
+      </div>
+    </div>
+    <canvas id="plot" role="img" aria-label="相対位置に対する群平均蛍光強度のグラフ"></canvas>
+    <ul id="legend" aria-label="群と細胞数"></ul>
+    <p class="small">各位置で、群内の細胞を1細胞ずつ同じ重みで平均しています。</p>
+  </section>
+</main>
+<script>
+"use strict";
+
+const numberPattern = /^[+-]?(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:e[+-]?\d+)?$/i;
+
+function readNumber(value) {
+  if (!numberPattern.test(value)) return NaN;
+  return Number(value.replace(",", "."));
+}
+
+function parseProfile(source) {
+  const lines = source.replace(/^\uFEFF/, "").split(/\r\n?|\n/);
+  const points = [];
+  let separator;
+  let columnCount;
+  for (const [index, line] of lines.entries()) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    if (separator === undefined) {
+      separator = ["\t", ";", ","].find(candidate => trimmed.includes(candidate)) || /\s+/;
+    }
+    const fields = trimmed.split(separator).map(field => field.trim().replace(/^"(.*)"$/, "$1").trim());
+    const distance = fields.at(-2) || "";
+    const intensity = fields.at(-1) || "";
+    const distanceLabel = /^(?:x\b|distance\b|distance_|position\b|距離)/i;
+    const intensityLabel = /^(?:y\b|gray[\s_]*value|grey[\s_]*value|intensity\b|value\b|蛍光強度|強度)/i;
+    const isHeader = separator instanceof RegExp
+      ? /^(?:x\b|distance\b|position\b|距離).*\s(?:y\b|gray[\s_]*value|grey[\s_]*value|intensity\b|value\b|蛍光強度|強度)/i.test(trimmed)
+      : distanceLabel.test(distance) && intensityLabel.test(intensity);
+    if (columnCount === undefined && isHeader) {
+      columnCount = 0;
+      continue;
+    }
+    const x = readNumber(distance);
+    const y = readNumber(intensity);
+    const hasRowNumber = fields.length === 3 && /^\d+$/.test(fields[0]);
+    if ((fields.length !== 2 && !hasRowNumber) || (columnCount && fields.length !== columnCount)
+        || !Number.isFinite(x) || !Number.isFinite(y)) {
+      throw new Error(`${index + 1}行目を読み取れません。距離と強度の2列を保存してください。`);
+    }
+    if (points.length && x <= points.at(-1).x) {
+      throw new Error(`${index + 1}行目の距離が前の行以下です。距離は重複なしの昇順にしてください。`);
+    }
+    columnCount = fields.length;
+    points.push({ x, y });
+  }
+  if (points.length < 2) throw new Error("距離と強度の組が2点以上必要です。");
+  return points;
+}
+
+function resample(points, background) {
+  const first = points[0];
+  const last = points.at(-1);
+  const span = last.x - first.x;
+  if (!Number.isFinite(span)) throw new Error("距離の範囲が大きすぎます。");
+  let upper = 1;
+  const values = Array.from({ length: 101 }, (_, percent) => {
+    if (percent === 0) return first.y - background;
+    if (percent === 100) return last.y - background;
+    const x = first.x + span * (percent / 100);
+    while (upper < points.length - 1 && points[upper].x < x) upper++;
+    const left = points[upper - 1];
+    const right = points[upper];
+    const fraction = (x - left.x) / (right.x - left.x);
+    return left.y * (1 - fraction) + right.y * fraction - background;
+  });
+  if (values.some(value => !Number.isFinite(value))) throw new Error("補正後の強度が数値範囲を超えています。");
+  return values;
+}
+
+function averageCells(cells) {
+  return cells[0].values.map((_, index) =>
+    cells.reduce((sum, cell) => sum + cell.values[index] / cells.length, 0)
+  );
+}
+
+function tableCsv(columns) {
+  const quote = value => '"' + value.replaceAll('"', '""') + '"';
+  const header = ["相対位置 (%)", ...columns.map(column => column.label)].map(quote).join(",");
+  const rows = Array.from({ length: 101 }, (_, percent) =>
+    [percent, ...columns.map(column => column.values[percent])].join(",")
+  );
+  return "\uFEFF" + [header, ...rows].join("\r\n") + "\r\n";
+}
+
+const groups = [];
+const groupsElement = document.querySelector("#groups");
+const calculateButton = document.querySelector("#calculate");
+const resultsSection = document.querySelector("#results");
+const statusElement = document.querySelector("#status");
+const errorsElement = document.querySelector("#errors");
+const canvas = document.querySelector("#plot");
+const legendElement = document.querySelector("#legend");
+const palette = ["#16678b", "#b24631", "#02795f", "#82458e", "#936500"];
+let groupCount = 0;
+let result = [];
+
+function element(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+
+function clearResult() {
+  result = [];
+  resultsSection.hidden = true;
+  statusElement.textContent = "";
+  errorsElement.replaceChildren();
+  errorsElement.hidden = true;
+}
+
+function addGroup(defaultName) {
+  const fieldset = element("fieldset");
+  const title = element("legend", `群 ${++groupCount}`);
+  const top = element("div", "", "row");
+  const nameLabel = element("label", "群名 ");
+  const name = element("input");
+  name.type = "text";
+  name.value = defaultName || title.textContent;
+  name.addEventListener("input", clearResult);
+  nameLabel.append(name);
+  const remove = element("button", "群を削除", "small");
+  remove.type = "button";
+  remove.setAttribute("aria-label", `${title.textContent}を削除`);
+  top.append(nameLabel, remove);
+  const picker = element("input");
+  picker.type = "file";
+  picker.accept = ".csv,.tsv,.txt";
+  picker.multiple = true;
+  picker.setAttribute("aria-label", `${title.textContent}のファイルを選択`);
+  const list = element("ul", "", "file-list");
+  fieldset.append(title, top, picker, list);
+  const group = { name, title, files: [] };
+  groups.push(group);
+  groupsElement.append(fieldset);
+
+  remove.addEventListener("click", () => {
+    groups.splice(groups.indexOf(group), 1);
+    fieldset.remove();
+    clearResult();
+  });
+
+  picker.addEventListener("change", () => {
+    for (const file of picker.files) {
+      const repeated = group.files.some(entry =>
+        entry.file.name === file.name && entry.file.size === file.size && entry.file.lastModified === file.lastModified
+      );
+      if (repeated) continue;
+      const row = element("li");
+      const backgroundLabel = element("label", "背景 ", "small");
+      const background = element("input");
+      background.type = "number";
+      background.step = "any";
+      background.placeholder = "省略可";
+      background.setAttribute("aria-label", `${file.name}の背景平均`);
+      background.addEventListener("input", clearResult);
+      backgroundLabel.append(background);
+      const removeFile = element("button", "削除", "small");
+      removeFile.type = "button";
+      removeFile.setAttribute("aria-label", `${file.name}を削除`);
+      const entry = { file, background };
+      group.files.push(entry);
+      removeFile.addEventListener("click", () => {
+        group.files.splice(group.files.indexOf(entry), 1);
+        row.remove();
+        clearResult();
+      });
+      row.append(element("span", file.name, "file-name"), backgroundLabel, removeFile);
+      list.append(row);
+    }
+    picker.value = "";
+    clearResult();
+  });
+  clearResult();
+}
+
+async function calculate() {
+  clearResult();
+  const selected = groups.filter(group => group.files.length);
+  if (!selected.length) {
+    statusElement.textContent = "少なくとも1つのファイルを選んでください。";
+    return;
+  }
+  const groupNames = selected.map(group => group.name.value.trim() || group.title.textContent);
+  if (new Set(groupNames).size !== groupNames.length) {
+    statusElement.textContent = "ファイルを追加した各群に異なる群名を付けてください。";
+    return;
+  }
+  calculateButton.disabled = true;
+  groupsElement.inert = true;
+  statusElement.textContent = "ファイルを読み込んでいます。";
+  const errors = [];
+  const pending = [];
+  try {
+    for (const [index, group] of selected.entries()) {
+      const name = groupNames[index];
+      const cells = [];
+      for (const { file, background } of group.files) {
+        try {
+          if (background.validity.badInput || (background.value && !Number.isFinite(background.valueAsNumber))) {
+            throw new Error("背景平均を数値で入力してください。");
+          }
+          const points = parseProfile(await file.text());
+          cells.push({ name: file.name, values: resample(points, background.value ? background.valueAsNumber : 0) });
+        } catch (error) {
+          errors.push(`${name} / ${file.name} — ${error.message}`);
+        }
+      }
+      if (cells.length) pending.push({ name, cells, mean: averageCells(cells) });
+    }
+    if (errors.length) {
+      errorsElement.replaceChildren(...errors.map(error => element("li", error)));
+      errorsElement.hidden = false;
+      statusElement.textContent = "読み込めないファイルがあります。修正または削除してから再計算してください。";
+      return;
+    }
+    result = pending;
+    statusElement.textContent = `${result.length}群、${result.reduce((total, group) => total + group.cells.length, 0)}細胞を集計しました。`;
+    showResult();
+  } finally {
+    groupsElement.inert = false;
+    calculateButton.disabled = false;
+  }
+}
+
+function groupColor(index) {
+  return palette[index % palette.length];
+}
+
+function groupLabel(group) {
+  return `${group.name}（n = ${group.cells.length}）`;
+}
+
+function groupLineDash(index) {
+  return index < palette.length ? [] : [7, 4];
+}
+
+function showResult() {
+  legendElement.replaceChildren(...result.map((group, index) => {
+    const entry = element("li");
+    const swatch = element("span", "", "swatch");
+    swatch.style.borderColor = groupColor(index);
+    if (index >= palette.length) swatch.style.borderTopStyle = "dashed";
+    entry.append(swatch, element("span", groupLabel(group)));
+    return entry;
+  }));
+  resultsSection.hidden = false;
+  drawPlot();
+}
+
+function drawPlot() {
+  if (!result.length) return;
+  const { width, height } = canvas.getBoundingClientRect();
+  const density = window.devicePixelRatio || 1;
+  canvas.width = Math.round(width * density);
+  canvas.height = Math.round(height * density);
+  const ctx = canvas.getContext("2d");
+  ctx.scale(density, density);
+  paintPlot(ctx, width, height);
+}
+
+function paintPlot(ctx, width, height) {
+  ctx.save();
+  ctx.font = "12px system-ui, sans-serif";
+  const values = result.flatMap(group => group.mean);
+  let low = values.reduce((min, value) => Math.min(min, value), Infinity);
+  let high = values.reduce((max, value) => Math.max(max, value), -Infinity);
+  const padding = (high - low) * .08 || Math.max(1, Math.abs(low) * .08);
+  low -= padding;
+  high += padding;
+  const ticks = Array.from({ length: 6 }, (_, index) => low + (high - low) * index / 5);
+  const formatter = new Intl.NumberFormat("ja-JP", { maximumSignificantDigits: 5 });
+  const axisLabels = ticks.map(value => formatter.format(value));
+  const left = Math.max(...axisLabels.map(label => ctx.measureText(label).width)) + 12;
+  const right = width - 18;
+  const top = 28;
+  const bottom = height - 44;
+  const x = percent => left + (right - left) * percent / 100;
+  const y = value => bottom - (bottom - top) * (value - low) / (high - low);
+
+  ctx.fillStyle = "#476078";
+  ctx.textAlign = "left";
+  ctx.fillText("平均蛍光強度", left, 15);
+  ctx.textAlign = "right";
+  axisLabels.forEach((label, index) => {
+    const tickY = y(ticks[index]);
+    ctx.strokeStyle = "#d5e0e9";
+    ctx.beginPath();
+    ctx.moveTo(left, tickY);
+    ctx.lineTo(right, tickY);
+    ctx.stroke();
+    ctx.fillText(label, left - 6, tickY + 4);
+  });
+  ctx.textAlign = "center";
+  for (let percent = 0; percent <= 100; percent += 20) {
+    ctx.fillText(`${percent}%`, x(percent), bottom + 16);
+  }
+  ctx.fillText("線上の相対位置", (left + right) / 2, height - 8);
+
+  result.forEach((group, index) => {
+    ctx.strokeStyle = groupColor(index);
+    ctx.lineWidth = 2.5;
+    ctx.setLineDash(groupLineDash(index));
+    ctx.beginPath();
+    ctx.moveTo(x(0), y(group.mean[0]));
+    group.mean.slice(1).forEach((value, step) => ctx.lineTo(x(step + 1), y(value)));
+    ctx.stroke();
+  });
+  ctx.restore();
+}
+
+function downloadPlotPng() {
+  if (!result.length) return;
+  const exportCanvas = element("canvas");
+  const ctx = exportCanvas.getContext("2d");
+  const width = 1200;
+  const padding = 28;
+  const plotTop = 60;
+  const plotHeight = 420;
+  const legendTop = plotTop + plotHeight + 24;
+  const lineHeight = 27;
+  const legendFont = "15px system-ui, sans-serif";
+  const legendLabelOffset = 34;
+  const right = width - padding;
+  const maxLabelWidth = right - padding - legendLabelOffset;
+
+  ctx.font = legendFont;
+  let legendX = padding;
+  let legendY = legendTop;
+  const entries = result.map(group => {
+    const label = groupLabel(group);
+    const entryWidth = Math.min(ctx.measureText(label).width, maxLabelWidth) + legendLabelOffset;
+    if (legendX + entryWidth > right && legendX > padding) {
+      legendX = padding;
+      legendY += lineHeight;
+    }
+    const entry = { label, x: legendX, y: legendY };
+    legendX += entryWidth + 26;
+    return entry;
+  });
+
+  const height = legendY + padding;
+  const scale = 2;
+  exportCanvas.width = width * scale;
+  exportCanvas.height = height * scale;
+  ctx.scale(scale, scale);
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, width, height);
+  ctx.fillStyle = "#17293e";
+  ctx.font = "650 23px system-ui, sans-serif";
+  ctx.fillText(document.querySelector("#result-title").textContent, padding, 40);
+  ctx.save();
+  ctx.translate(padding, plotTop);
+  paintPlot(ctx, width - 2 * padding, plotHeight);
+  ctx.restore();
+
+  ctx.font = legendFont;
+  ctx.textBaseline = "middle";
+  ctx.lineWidth = 3;
+  entries.forEach(({ label, x, y }, index) => {
+    ctx.strokeStyle = groupColor(index);
+    ctx.setLineDash(groupLineDash(index));
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.lineTo(x + 24, y);
+    ctx.stroke();
+    ctx.fillText(label, x + legendLabelOffset, y, maxLabelWidth);
+  });
+
+  exportCanvas.toBlob(blob => {
+    if (blob) downloadFile("imagej-group-mean-profile.png", blob);
+    else statusElement.textContent = "グラフをPNGに変換できませんでした。";
+  }, "image/png");
+}
+
+function downloadCsv(name, columns) {
+  downloadFile(name, new Blob([tableCsv(columns)], { type: "text/csv;charset=utf-8" }));
+}
+
+function downloadFile(name, blob) {
+  const url = URL.createObjectURL(blob);
+  const link = element("a");
+  link.href = url;
+  link.download = name;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+document.querySelector("#add-group").addEventListener("click", () => {
+  if (!calculateButton.disabled) addGroup();
+});
+calculateButton.addEventListener("click", calculate);
+document.querySelector("#plot-png").addEventListener("click", downloadPlotPng);
+document.querySelector("#mean-csv").addEventListener("click", () => downloadCsv("imagej-group-means.csv",
+  result.map(group => ({ label: `群平均 | ${group.name} (n=${group.cells.length})`, values: group.mean }))
+));
+document.querySelector("#cell-csv").addEventListener("click", () => downloadCsv("imagej-cell-profiles.csv",
+  result.flatMap(group => group.cells.map(cell => ({ label: `細胞 | ${group.name} | ${cell.name}`, values: cell.values })))
+));
+new ResizeObserver(drawPlot).observe(canvas);
+addGroup("対照群");
+addGroup("処理群");
+</script>
+</body>
+</html>
